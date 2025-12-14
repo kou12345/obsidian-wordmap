@@ -4,12 +4,19 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, List
+from typing import Iterable, Iterator, List, Sequence, Set
 
 from .stopwords import ALLOW_SHORT, STOP_CODE, STOP_EN, STOP_JA, STOP_META
 
 # 日本語・英語をまとめて拾うシンプルな正規表現。記号や数字だけは除外。
 TOKEN_PATTERN = re.compile(r"[一-龯々〆ヵヶぁ-ゔァ-ヴーｦ-ﾟー]+|[A-Za-z][A-Za-z0-9_.+#/@-]*")
+
+try:
+    from fugashi import Tagger
+
+    _TAGGER = Tagger()
+except Exception:  # pragma: no cover - fallback when fugashi is not installed
+    _TAGGER = None
 
 
 @dataclass
@@ -19,6 +26,8 @@ class AnalysisResult:
     clusters: List[List[str]]
     total_tokens: int
     files_scanned: int
+    doc_freq: Counter[str]
+    doc_freq: Counter[str]
 
 
 def strip_code_blocks(text: str) -> str:
@@ -26,29 +35,63 @@ def strip_code_blocks(text: str) -> str:
     return re.sub(r"```.*?```", "", text, flags=re.DOTALL)
 
 
-def tokenize(text: str) -> Iterator[str]:
+def _tokenize_japanese_chunk(chunk: str) -> Iterator[str]:
+    """Use fugashi to split Japanese chunk into lemmas."""
+    if _TAGGER is None:
+        return iter(())
+    for tok in _TAGGER(chunk):
+        surface = tok.surface
+        if surface.isdigit():
+            continue
+        # ASCII は英語トークナイザーに任せる
+        if surface.encode("utf-8").isascii():
+            continue
+        lemma = getattr(tok.feature, "lemma", None) or getattr(tok.feature, "base_form", None) or surface
+        pos = getattr(tok.feature, "pos1", None) or getattr(tok.feature, "pos", None)
+        token = lemma
+        if len(token) <= 1:
+            continue
+        yield token, pos
+
+
+def _tokenize_english_token(raw: str) -> Sequence[str]:
+    is_ascii = raw.encode("utf-8").isascii()
+    if not is_ascii:
+        return ()
+    token = raw.lower()
+    if token.isdigit():
+        return ()
+    if len(token) <= 2 and token not in ALLOW_SHORT:
+        return ()
+    if token in STOP_EN or token in STOP_CODE or token in STOP_META:
+        return ()
+    cleaned = re.sub(r"[^a-z0-9]", "", token)
+    if not cleaned:
+        return ()
+    return (cleaned,)
+
+
+def tokenize(text: str, allow_pos: Set[str] | None = None) -> Iterator[str]:
+    """
+    Combine regex-based scanning (順序を保持) と fugashi による日本語の正規化を行う。
+    """
     for raw in TOKEN_PATTERN.findall(text):
         if raw.startswith(("http", "https", "www.")):
             continue
-        is_ascii = raw.encode("utf-8").isascii()
-        token = raw.lower() if is_ascii else raw
-
-        if token.isdigit():
-            continue
-        if len(token) <= 2 and token not in ALLOW_SHORT:
-            continue
-
-        if token in STOP_EN or token in STOP_JA or token in STOP_CODE or token in STOP_META:
-            continue
-
-        # 英単語から記号を削ぎ落として意味のある部分だけ残す
-        if is_ascii:
-            cleaned = re.sub(r"[^a-z0-9]", "", token)
-            if not cleaned:
-                continue
-            token = cleaned
-
-        yield token
+        if raw.encode("utf-8").isascii():
+            for tok in _tokenize_english_token(raw):
+                yield tok
+        else:
+            # 日本語チャンクを形態素解析し、必要なら英語抽出も行う
+            for tok, pos in _tokenize_japanese_chunk(raw):
+                if tok in STOP_JA:
+                    continue
+                if allow_pos and pos and pos not in allow_pos:
+                    continue
+                yield tok
+            # チャンク内に紛れた英単語を拾う
+            for tok in _tokenize_english_token(raw):
+                yield tok
 
 
 def iter_markdown_files(vault_dir: Path) -> Iterable[Path]:
@@ -66,9 +109,11 @@ def analyze(
     top_n: int = 40,
     min_pair: int = 5,
     max_words_for_cluster: int = 200,
+    allow_pos: Set[str] | None = None,
 ) -> AnalysisResult:
     word_counter: Counter[str] = Counter()
     bigram_counter: Counter[tuple[str, str]] = Counter()
+    doc_freq: Counter[str] = Counter()
     files_scanned = 0
 
     for md_file in iter_markdown_files(vault_dir):
@@ -78,13 +123,14 @@ def analyze(
             text = md_file.read_text(encoding="utf-8", errors="ignore")
 
         text = strip_code_blocks(text)
-        tokens = list(tokenize(text))
+        tokens = list(tokenize(text, allow_pos=allow_pos))
         if not tokens:
             continue
 
         files_scanned += 1
         word_counter.update(tokens)
         bigram_counter.update(zip(tokens, tokens[1:]))
+        doc_freq.update(set(tokens))
 
     top_words = word_counter.most_common(top_n)
     top_bigrams = bigram_counter.most_common(top_n)
@@ -96,6 +142,7 @@ def analyze(
         clusters=clusters,
         total_tokens=sum(word_counter.values()),
         files_scanned=files_scanned,
+        doc_freq=doc_freq,
     )
 
 
@@ -151,4 +198,27 @@ def to_serializable(result: AnalysisResult) -> dict:
         "top_words": result.top_words,
         "top_bigrams": [({"a": a, "b": b}, cnt) for (a, b), cnt in result.top_bigrams],
         "clusters": result.clusters,
+        "doc_freq": result.doc_freq,
     }
+
+
+def suggest_stopwords(
+    word_counter: Counter[str],
+    doc_freq: Counter[str],
+    files_scanned: int,
+    top_k: int = 50,
+) -> list[tuple[str, float, int, int]]:
+    """
+    Suggest stopword candidates by low IDF (appears in many files) and high TF.
+    Returns list of (word, tfidf_like_score, tf, df) sorted ascending by score.
+    """
+    candidates = []
+    for word, tf in word_counter.most_common():
+        df = doc_freq.get(word, 0)
+        if df == 0:
+            continue
+        idf = 0 if files_scanned == 0 else (1.0 + __import__("math").log(files_scanned / (1 + df)))
+        score = tf * idf  # small score => high tf, low idf
+        candidates.append((word, score, tf, df))
+    candidates.sort(key=lambda x: x[1])
+    return candidates[:top_k]

@@ -1,6 +1,6 @@
 # obsidian-wordmap
 
-Obsidian Vault（デフォルトは `../Obsidian-Vault`）内の Markdown を走査し、頻出ワード・ビグラム・簡易クラスターを出力する小さなスクリプトです。追加の依存はなく、`uv run` で実行できます。
+Obsidian Vault（デフォルトは `../Obsidian-Vault`）内の Markdown を走査し、頻出ワード・ビグラム・簡易クラスターを出力する小さなスクリプトです。日本語は形態素解析（fugashi + unidic-lite）で正規化し、英語は正規表現ベースで抽出します。`uv run` で実行できます。
 
 ## 使い方
 
@@ -17,6 +17,8 @@ uv run obsidian-wordmap --top 100 --min-pair 3
 # 機械可読な JSON で出力
 uv run obsidian-wordmap --json > result.json
 ```
+
+初回は形態素解析用の辞書（unidic-lite）がダウンロードされます。
 
 ## 出力例（抜粋）
 
