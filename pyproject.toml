@@ -1,0 +1,19 @@
+[project]
+name = "obsidian-wordmap"
+version = "0.1.0"
+description = "Word frequency and topic co-occurrence analyzer for an Obsidian vault"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+obsidian-wordmap = "obsidian_wordmap.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv]
+package = true
